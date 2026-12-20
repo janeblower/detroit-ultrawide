@@ -1,5 +1,4 @@
-//! Blur fill: squeezes a stretched video frame back to 16:9 in the middle of the screen and paints
-//! a blurred, dimmed copy of it over the side bars.
+//! Blur fill: paints a blurred, dimmed copy of a pillarboxed video frame over the side bars.
 
 use ash::vk;
 
@@ -82,9 +81,6 @@ pub struct Fill {
     params: Params,
     blur_extent: vk::Extent2D,
     render_pass: vk::RenderPass,
-    /// The frame at 16:9, full height, in the swapchain format.
-    squeezed: vk::Image,
-    squeezed_memory: vk::DeviceMemory,
     blur: vk::Image,
     blur_memory: vk::DeviceMemory,
     blur_view: vk::ImageView,
@@ -117,47 +113,6 @@ fn memory_type(
                 .property_flags
                 .contains(flags)
     })
-}
-
-/// # Safety
-/// `device` must be live; on success the caller owns both handles.
-unsafe fn create_image(
-    device: &ash::Device,
-    props: &vk::PhysicalDeviceMemoryProperties,
-    info: &vk::ImageCreateInfo,
-) -> Result<(vk::Image, vk::DeviceMemory), vk::Result> {
-    // SAFETY: plain object creation on a live device; failures destroy what was made.
-    unsafe {
-        let image = device.create_image(info, None)?;
-        let requirements = device.get_image_memory_requirements(image);
-        let memory = memory_type(
-            props,
-            requirements.memory_type_bits,
-            vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        )
-        .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
-        .and_then(|type_index| {
-            device.allocate_memory(
-                &vk::MemoryAllocateInfo::default()
-                    .allocation_size(requirements.size)
-                    .memory_type_index(type_index),
-                None,
-            )
-        });
-        let memory = match memory {
-            Ok(m) => m,
-            Err(e) => {
-                device.destroy_image(image, None);
-                return Err(e);
-            }
-        };
-        if let Err(e) = device.bind_image_memory(image, memory, 0) {
-            device.destroy_image(image, None);
-            device.free_memory(memory, None);
-            return Err(e);
-        }
-        Ok((image, memory))
-    }
 }
 
 fn color_range(mip: u32, count: u32) -> vk::ImageSubresourceRange {
@@ -220,8 +175,6 @@ impl Fill {
             params,
             blur_extent,
             render_pass: vk::RenderPass::null(),
-            squeezed: vk::Image::null(),
-            squeezed_memory: vk::DeviceMemory::null(),
             blur: vk::Image::null(),
             blur_memory: vk::DeviceMemory::null(),
             blur_view: vk::ImageView::null(),
@@ -288,18 +241,21 @@ impl Fill {
                         | vk::ImageUsageFlags::SAMPLED,
                 )
                 .initial_layout(vk::ImageLayout::UNDEFINED);
-            (self.blur, self.blur_memory) = create_image(device, target.memory, &blur_info)?;
-            let squeezed_info = blur_info
-                .format(target.format)
-                .extent(vk::Extent3D {
-                    width: self.bars.content,
-                    height: self.extent.height,
-                    depth: 1,
-                })
-                .mip_levels(1)
-                .usage(vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST);
-            (self.squeezed, self.squeezed_memory) =
-                create_image(device, target.memory, &squeezed_info)?;
+            self.blur = device.create_image(&blur_info, None)?;
+            let requirements = device.get_image_memory_requirements(self.blur);
+            let type_index = memory_type(
+                target.memory,
+                requirements.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+            self.blur_memory = device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirements.size)
+                    .memory_type_index(type_index),
+                None,
+            )?;
+            device.bind_image_memory(self.blur, self.blur_memory, 0)?;
             self.blur_view = device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
                     .image(self.blur)
@@ -516,8 +472,7 @@ impl Fill {
         }
     }
 
-    /// Records and submits the fill for `image_index`, waiting on `wait`. A `stretched` frame is
-    /// squeezed to 16:9; otherwise the game already pillarboxed it.
+    /// Records and submits the fill for `image_index`, waiting on `wait`.
     /// Returns the semaphore the present must wait on instead.
     ///
     /// # Safety
@@ -529,7 +484,6 @@ impl Fill {
         queue: vk::Queue,
         image_index: u32,
         wait: &[vk::Semaphore],
-        stretched: bool,
     ) -> Result<vk::Semaphore, vk::Result> {
         let frame = self
             .frames
@@ -546,7 +500,7 @@ impl Fill {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            self.record(device, frame, image, stretched);
+            self.record(device, frame, image);
             device.end_command_buffer(frame.command)?;
             let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait.len()];
             let submit = vk::SubmitInfo::default()
@@ -559,13 +513,7 @@ impl Fill {
         Ok(frame.done)
     }
 
-    unsafe fn record(
-        &self,
-        device: &ash::Device,
-        frame: &Frame,
-        image: vk::Image,
-        stretched: bool,
-    ) {
+    unsafe fn record(&self, device: &ash::Device, frame: &Frame, image: vk::Image) {
         let cb = frame.command;
         let (width, height) = (self.extent.width, self.extent.height);
         let barrier = |image, mip, count, old, new, src_access, dst_access| {
@@ -599,15 +547,6 @@ impl Fill {
                         vk::AccessFlags::TRANSFER_READ,
                     ),
                     barrier(
-                        self.squeezed,
-                        0,
-                        1,
-                        vk::ImageLayout::UNDEFINED,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::AccessFlags::empty(),
-                        vk::AccessFlags::TRANSFER_WRITE,
-                    ),
-                    barrier(
                         self.blur,
                         0,
                         BLUR_MIPS,
@@ -618,85 +557,16 @@ impl Fill {
                     ),
                 ],
             );
-            let squeeze = vk::ImageBlit {
+            let video = vk::ImageBlit {
                 src_subresource: layers(0),
-                src_offsets: if stretched {
-                    [origin(), corner(width, height)]
-                } else {
-                    [
-                        vk::Offset3D {
-                            x: self.bars.bar as i32,
-                            y: 0,
-                            z: 0,
-                        },
-                        corner(self.bars.bar + self.bars.content, height),
-                    ]
-                },
-                dst_subresource: layers(0),
-                dst_offsets: [origin(), corner(self.bars.content, height)],
-            };
-            device.cmd_blit_image(
-                cb,
-                image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                self.squeezed,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[squeeze],
-                vk::Filter::LINEAR,
-            );
-            device.cmd_pipeline_barrier(
-                cb,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &[
-                    barrier(
-                        self.squeezed,
-                        0,
-                        1,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                        vk::AccessFlags::TRANSFER_READ,
-                    ),
-                    barrier(
-                        image,
-                        0,
-                        1,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        vk::AccessFlags::TRANSFER_READ,
-                        vk::AccessFlags::TRANSFER_WRITE,
-                    ),
-                ],
-            );
-            device.cmd_copy_image(
-                cb,
-                self.squeezed,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::ImageCopy {
-                    src_subresource: layers(0),
-                    src_offset: origin(),
-                    dst_subresource: layers(0),
-                    dst_offset: vk::Offset3D {
+                src_offsets: [
+                    vk::Offset3D {
                         x: self.bars.bar as i32,
                         y: 0,
                         z: 0,
                     },
-                    extent: vk::Extent3D {
-                        width: self.bars.content,
-                        height,
-                        depth: 1,
-                    },
-                }],
-            );
-            let video = vk::ImageBlit {
-                src_subresource: layers(0),
-                src_offsets: [origin(), corner(self.bars.content, height)],
+                    corner(self.bars.bar + self.bars.content, height),
+                ],
                 dst_subresource: layers(0),
                 dst_offsets: [
                     origin(),
@@ -705,7 +575,7 @@ impl Fill {
             };
             device.cmd_blit_image(
                 cb,
-                self.squeezed,
+                image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 self.blur,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
@@ -785,9 +655,9 @@ impl Fill {
                         image,
                         0,
                         1,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                        vk::AccessFlags::TRANSFER_WRITE,
+                        vk::AccessFlags::TRANSFER_READ,
                         vk::AccessFlags::COLOR_ATTACHMENT_READ
                             | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
                     ),
@@ -877,8 +747,6 @@ impl Fill {
             device.destroy_image_view(self.blur_view, None);
             device.destroy_image(self.blur, None);
             device.free_memory(self.blur_memory, None);
-            device.destroy_image(self.squeezed, None);
-            device.free_memory(self.squeezed_memory, None);
             device.destroy_render_pass(self.render_pass, None);
         }
     }

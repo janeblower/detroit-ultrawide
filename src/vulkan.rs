@@ -48,13 +48,11 @@ impl DeviceState {
     /// The blits and the shader need these on the swapchain format and on RGBA16F.
     fn can_fill(&self, swapchain_format: vk::Format) -> bool {
         use vk::FormatFeatureFlags as F;
-        self.supports(
-            swapchain_format,
-            F::BLIT_SRC | F::BLIT_DST | F::COLOR_ATTACHMENT,
-        ) && self.supports(
-            crate::fill::BLUR_FORMAT,
-            F::BLIT_SRC | F::BLIT_DST | F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR,
-        )
+        self.supports(swapchain_format, F::BLIT_SRC | F::COLOR_ATTACHMENT)
+            && self.supports(
+                crate::fill::BLUR_FORMAT,
+                F::BLIT_SRC | F::BLIT_DST | F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR,
+            )
     }
 }
 
@@ -239,16 +237,15 @@ unsafe extern "system" fn create_swapchain(
     let real = real!(REAL_CREATE_SWAPCHAIN, vk::PFN_vkCreateSwapchainKHR);
     // SAFETY: the game passes a valid create info.
     let mut patched = unsafe { *info };
-    // Blits read and write the swapchain image; drivers on Windows support this usage for swapchains.
-    patched.image_usage |= vk::ImageUsageFlags::TRANSFER_SRC
-        | vk::ImageUsageFlags::TRANSFER_DST
-        | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    // Blits read the swapchain image; drivers on Windows support this usage for swapchains.
+    patched.image_usage |=
+        vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::COLOR_ATTACHMENT;
     // SAFETY: same create info with extra usage bits.
     let mut result = unsafe { real(device, &patched, allocator, out) };
     let usable = result == vk::Result::SUCCESS;
     if !usable {
         crate::log(&format!(
-            "swapchain with transfer usage failed ({result:?}), creating it unchanged"
+            "swapchain with TRANSFER_SRC failed ({result:?}), creating it unchanged"
         ));
         // SAFETY: the game's own create info.
         result = unsafe { real(device, info, allocator, out) };
@@ -315,11 +312,7 @@ unsafe extern "system" fn destroy_swapchain(
 }
 
 /// Runs the fill for a single-swapchain present; returns the semaphore to wait on instead.
-fn fill_before_present(
-    queue: vk::Queue,
-    info: &vk::PresentInfoKHR,
-    stretched: bool,
-) -> Option<vk::Semaphore> {
+fn fill_before_present(queue: vk::Queue, info: &vk::PresentInfoKHR) -> Option<vk::Semaphore> {
     if info.swapchain_count != 1 {
         return None;
     }
@@ -361,7 +354,7 @@ fn fill_before_present(
     });
     let fill = fill.as_ref().ok()?;
     // SAFETY: the queue belongs to `family` and the image is the one being presented.
-    match unsafe { fill.submit(&st.device, queue, index, wait, stretched) } {
+    match unsafe { fill.submit(&st.device, queue, index, wait) } {
         Ok(done) => Some(done),
         Err(e) => {
             crate::log(&format!("blur fill submit failed: {e:?}"));
@@ -377,8 +370,9 @@ unsafe extern "system" fn queue_present(
     let real = real!(REAL_QUEUE_PRESENT, vk::PFN_vkQueuePresentKHR);
     // SAFETY: the game passes a valid present info.
     let info_ref = unsafe { &*info };
-    let replaced = crate::video::showing()
-        .and_then(|stretched| fill_before_present(queue, info_ref, stretched));
+    let replaced = crate::video::active()
+        .then(|| fill_before_present(queue, info_ref))
+        .flatten();
     match replaced {
         Some(done) => {
             let mut patched = *info_ref;

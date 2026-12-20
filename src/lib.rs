@@ -3,6 +3,7 @@
 mod fill;
 mod hud;
 mod iat;
+mod movie;
 mod sys;
 mod video;
 mod vulkan;
@@ -250,6 +251,10 @@ extern "system" fn DllMain(_module: *mut c_void, reason: u32, _reserved: *mut c_
         match unsafe { vulkan::install(base) } {
             Ok(()) => log("blur fill hooks installed"),
             Err(e) => log(&format!("blur fill hooks not installed: {e}")),
+        }
+        match unsafe { movie::install(base) } {
+            Ok(()) => log("video draw hooks installed"),
+            Err(e) => log(&format!("video draw hooks not installed: {e}")),
         }
     }
     1

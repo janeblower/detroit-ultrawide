@@ -1,15 +1,13 @@
-//! Tracks full-screen pre-rendered Bink videos and keeps them at 16:9 while they play.
+//! Tracks full-screen pre-rendered Bink videos.
 //!
-//! The engine draws videos across the whole render viewport, which the ultrawide patch makes as
-//! wide as the screen, so they come out stretched; while one is playing the present hook squeezes
-//! the frame back to 16:9 and fills the bars. Videos opened by the Scaleform UI (the boot videos)
-//! are placed at 16:9 by the UI itself (0x140bc4748), so the hook only fills the bars. The game's viewport is never touched at runtime: resizing it after a
-//! level loaded under a video ended in VK_ERROR_DEVICE_LOST.
+//! Videos opened by the Scaleform UI (the boot videos) are placed at 16:9 by the UI itself
+//! (0x140bc4748). The rest the engine draws across the whole render viewport, which the
+//! ultrawide patch makes as wide as the screen; `movie` narrows that one draw back to 16:9.
+//! While either kind plays, the present hook fills the bars.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use crate::hud::VANILLA_ASPECT;
 
@@ -29,47 +27,57 @@ static REAL_DO_FRAME: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static CINEMATICS: Mutex<Cinematics> = Mutex::new(Cinematics(Vec::new()));
 static PLAYING: AtomicBool = AtomicBool::new(false);
-/// A paused video stops decoding; once its last frame is this old the pause menu is on screen.
-const FRAME_TIMEOUT: Duration = Duration::from_millis(300);
+static ENGINE_PLAYING: AtomicBool = AtomicBool::new(false);
 
 struct Cinematic {
     handle: usize,
-    stretched: bool,
-    last_frame: Option<Instant>,
+    /// Drawn by the engine across the viewport rather than placed by the UI.
+    engine: bool,
+    started: bool,
 }
 
 /// Open cinematics.
 struct Cinematics(Vec<Cinematic>);
 
 impl Cinematics {
-    fn open(&mut self, handle: usize, stretched: bool) {
+    fn open(&mut self, handle: usize, engine: bool) {
         self.0.push(Cinematic {
             handle,
-            stretched,
-            last_frame: None,
+            engine,
+            started: false,
         });
     }
 
-    /// Records a decoded frame; returns true on the first frame of a tracked cinematic.
-    fn advance(&mut self, handle: usize, now: Instant) -> bool {
+    /// Returns true on the first decoded frame of a tracked cinematic.
+    fn advance(&mut self, handle: usize) -> bool {
         self.0
             .iter_mut()
             .find(|c| c.handle == handle)
-            .is_some_and(|c| c.last_frame.replace(now).is_none())
+            .is_some_and(|c| !std::mem::replace(&mut c.started, true))
     }
 
-    /// Returns whether any cinematic is still playing.
-    fn close(&mut self, handle: usize) -> bool {
+    fn close(&mut self, handle: usize) {
         self.0.retain(|c| c.handle != handle);
-        self.0.iter().any(|c| c.last_frame.is_some())
     }
 
-    /// `Some(stretched)` while a cinematic is still decoding frames.
-    fn showing(&self, now: Instant) -> Option<bool> {
-        self.0
-            .iter()
-            .filter(|c| c.last_frame.is_some_and(|t| now - t < FRAME_TIMEOUT))
-            .fold(None, |any, c| Some(any.unwrap_or(false) || c.stretched))
+    fn playing(&self) -> bool {
+        self.0.iter().any(|c| c.started)
+    }
+
+    fn engine_playing(&self) -> bool {
+        self.0.iter().any(|c| c.started && c.engine)
+    }
+
+    fn publish(&self) {
+        ENGINE_PLAYING.store(self.engine_playing(), Ordering::Release);
+        let playing = self.playing();
+        if PLAYING.swap(playing, Ordering::AcqRel) != playing {
+            crate::log(if playing {
+                "video: 16:9 with blur fill"
+            } else {
+                "video: ultrawide"
+            });
+        }
     }
 }
 
@@ -77,10 +85,14 @@ fn cinematics() -> std::sync::MutexGuard<'static, Cinematics> {
     CINEMATICS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `Some` while a full-screen pre-rendered video is on screen; `true` when the engine drew it
-/// stretched across the whole screen, `false` when the UI already placed it at 16:9.
-pub fn showing() -> Option<bool> {
-    cinematics().showing(Instant::now())
+/// True from the first frame of a full-screen pre-rendered video until it closes, paused or not.
+pub fn active() -> bool {
+    PLAYING.load(Ordering::Acquire)
+}
+
+/// True while a video the engine draws across the viewport is playing.
+pub fn engine_playing() -> bool {
+    ENGINE_PLAYING.load(Ordering::Acquire)
 }
 
 /// Full-screen cinematics are 1920x1080; in-world screens use smaller, non-16:9 videos.
@@ -144,11 +156,11 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
 
 /// Every shown frame is decoded here; flashbacks synced to a scene never reach BinkNextFrame.
 unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, count: i32) -> i32 {
-    if cinematics().advance(handle as usize, Instant::now())
-        && !PLAYING.swap(true, Ordering::AcqRel)
-    {
-        crate::log("video: 16:9 with blur fill");
+    let mut list = cinematics();
+    if list.advance(handle as usize) {
+        list.publish();
     }
+    drop(list);
     // SAFETY: REAL_DO_FRAME is the game's own BinkDoFrameAsyncMulti import.
     unsafe {
         let real: BinkDoFrameFn = std::mem::transmute(REAL_DO_FRAME.load(Ordering::Acquire));
@@ -157,10 +169,10 @@ unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, 
 }
 
 unsafe extern "system" fn bink_close(handle: *mut c_void) {
-    let playing = cinematics().close(handle as usize);
-    if PLAYING.swap(playing, Ordering::AcqRel) && !playing {
-        crate::log("video: ultrawide");
-    }
+    let mut list = cinematics();
+    list.close(handle as usize);
+    list.publish();
+    drop(list);
     // SAFETY: REAL_CLOSE is the game's own BinkClose import.
     unsafe {
         let real: BinkHandleFn = std::mem::transmute(REAL_CLOSE.load(Ordering::Acquire));
@@ -190,28 +202,23 @@ mod tests {
 
     #[test]
     fn playback_follows_bink_events() {
-        let t = Instant::now();
         let mut list = Cinematics(Vec::new());
         list.open(1, false);
         list.open(2, true);
         list.open(3, true);
-        assert_eq!(list.showing(t), None, "nothing has started yet");
-        assert!(list.advance(1, t));
-        assert!(!list.advance(1, t), "only the first frame starts playback");
-        assert!(!list.advance(9, t), "untracked handles are ignored");
-        assert_eq!(list.showing(t), Some(false), "the UI video is already 16:9");
-        assert!(list.advance(2, t));
-        assert_eq!(list.showing(t), Some(true));
-        assert_eq!(
-            list.showing(t + FRAME_TIMEOUT),
-            None,
-            "paused videos stop decoding"
-        );
-        assert!(!list.advance(2, t + FRAME_TIMEOUT));
-        assert_eq!(list.showing(t + FRAME_TIMEOUT), Some(true), "resumed");
-        assert!(list.close(1), "video 2 is still playing");
-        assert!(!list.close(2), "video 3 was opened but never played");
-        assert!(!list.close(3));
+        assert!(!list.playing(), "nothing has started yet");
+        assert!(list.advance(1));
+        assert!(!list.advance(1), "only the first frame starts playback");
+        assert!(!list.advance(9), "untracked handles are ignored");
+        assert!(list.playing());
+        assert!(!list.engine_playing(), "the UI video is already 16:9");
+        assert!(list.advance(2));
+        assert!(list.engine_playing());
+        list.close(1);
+        assert!(list.engine_playing(), "video 2 is still playing");
+        list.close(2);
+        assert!(!list.playing(), "video 3 was opened but never played");
+        list.close(3);
         assert!(list.0.is_empty());
     }
 }

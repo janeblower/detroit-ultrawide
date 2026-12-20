@@ -516,7 +516,8 @@ impl Fill {
         }
     }
 
-    /// Records and submits the fill for `image_index`, waiting on `wait`.
+    /// Records and submits the fill for `image_index`, waiting on `wait`. A `stretched` frame is
+    /// squeezed to 16:9; otherwise the game already pillarboxed it.
     /// Returns the semaphore the present must wait on instead.
     ///
     /// # Safety
@@ -528,6 +529,7 @@ impl Fill {
         queue: vk::Queue,
         image_index: u32,
         wait: &[vk::Semaphore],
+        stretched: bool,
     ) -> Result<vk::Semaphore, vk::Result> {
         let frame = self
             .frames
@@ -544,7 +546,7 @@ impl Fill {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            self.record(device, frame, image);
+            self.record(device, frame, image, stretched);
             device.end_command_buffer(frame.command)?;
             let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait.len()];
             let submit = vk::SubmitInfo::default()
@@ -557,7 +559,13 @@ impl Fill {
         Ok(frame.done)
     }
 
-    unsafe fn record(&self, device: &ash::Device, frame: &Frame, image: vk::Image) {
+    unsafe fn record(
+        &self,
+        device: &ash::Device,
+        frame: &Frame,
+        image: vk::Image,
+        stretched: bool,
+    ) {
         let cb = frame.command;
         let (width, height) = (self.extent.width, self.extent.height);
         let barrier = |image, mip, count, old, new, src_access, dst_access| {
@@ -612,7 +620,18 @@ impl Fill {
             );
             let squeeze = vk::ImageBlit {
                 src_subresource: layers(0),
-                src_offsets: [origin(), corner(width, height)],
+                src_offsets: if stretched {
+                    [origin(), corner(width, height)]
+                } else {
+                    [
+                        vk::Offset3D {
+                            x: self.bars.bar as i32,
+                            y: 0,
+                            z: 0,
+                        },
+                        corner(self.bars.bar + self.bars.content, height),
+                    ]
+                },
                 dst_subresource: layers(0),
                 dst_offsets: [origin(), corner(self.bars.content, height)],
             };

@@ -357,7 +357,7 @@ fn fill_before_present(queue: vk::Queue, info: &vk::PresentInfoKHR) -> Option<vk
     });
     let fill = fill.as_ref().ok()?;
     // SAFETY: the queue belongs to `family` and the image is the one being presented.
-    match unsafe { fill.submit(&st.device, queue, index, wait) } {
+    match unsafe { fill.submit(&st.device, queue, index, wait, crate::video::stretched()) } {
         Ok(done) => Some(done),
         Err(e) => {
             crate::log(&format!("blur fill submit failed: {e:?}"));

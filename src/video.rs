@@ -1,8 +1,9 @@
 //! Tracks full-screen pre-rendered Bink videos and keeps them at 16:9 while they play.
 //!
-//! With the ultrawide patch the render viewport spans the whole screen, so the game stretches
-//! 1920x1080 videos across it. While one is playing the present hook squeezes the frame back to
-//! 16:9 and fills the bars. The game's viewport is never touched at runtime: resizing it after a
+//! Videos fill the game's render viewport. Usually that spans the whole screen and the video is
+//! stretched; while one is playing the present hook squeezes the frame back to 16:9 and fills the
+//! bars. When the viewport is still 16:9 (the boot videos) the game pillarboxes it itself and the
+//! hook only fills the bars. The game's viewport is never touched at runtime: resizing it after a
 //! level loaded under a video ended in VK_ERROR_DEVICE_LOST.
 
 use std::ffi::c_void;
@@ -10,6 +11,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::hud::VANILLA_ASPECT;
+
+/// Pointer to the game's display object (read at 0x14014fcca and many other places).
+const DISPLAY_RVA: usize = 0x2a10158;
+/// Render viewport size after aspect fitting, written by 0x140150eb0.
+const DISPLAY_VIEWPORT: usize = 0x11cc;
 
 /// Set on the long-lived in-game 1080p video (opened from a file handle), never on cinematics.
 const BINK_FILE_HANDLE: u32 = 0x0080_0000;
@@ -60,6 +66,35 @@ pub fn active() -> bool {
 }
 
 /// Full-screen cinematics are 1920x1080; in-world screens use smaller, non-16:9 videos.
+fn viewport() -> Option<(u32, u32)> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: the global is inside the checked game image; the display object it points to
+    // lives for the whole session once created.
+    unsafe {
+        let display = ((base + DISPLAY_RVA) as *const *const u8).read();
+        if display.is_null() {
+            return None;
+        }
+        let size = display
+            .add(DISPLAY_VIEWPORT)
+            .cast::<[u32; 2]>()
+            .read_unaligned();
+        (size[1] != 0).then_some((size[0], size[1]))
+    }
+}
+
+/// True when the game draws the video across a wider-than-16:9 viewport.
+pub fn stretched() -> bool {
+    viewport().is_none_or(|(w, h)| is_wider_than_video(w, h))
+}
+
+fn is_wider_than_video(width: u32, height: u32) -> bool {
+    width as f32 / height as f32 > VANILLA_ASPECT + 0.01
+}
+
 pub fn is_fullscreen_video(width: u32, height: u32) -> bool {
     height != 0 && width >= 1280 && (width as f32 / height as f32 - VANILLA_ASPECT).abs() < 0.01
 }
@@ -118,7 +153,10 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
 
 unsafe extern "system" fn bink_next_frame(handle: *mut c_void) {
     if cinematics().advance(handle as usize) && !PLAYING.swap(true, Ordering::AcqRel) {
-        crate::log("video: 16:9 with blur fill");
+        crate::log(&format!(
+            "video: 16:9 with blur fill, game viewport {:?}",
+            viewport()
+        ));
     }
     // SAFETY: REAL_NEXT_FRAME is the game's own BinkNextFrame import.
     unsafe {
@@ -150,6 +188,13 @@ mod tests {
         assert!(!is_fullscreen_video(1024, 512));
         assert!(!is_fullscreen_video(2048, 1024));
         assert!(!is_fullscreen_video(1920, 0));
+    }
+
+    #[test]
+    fn squeezes_only_wide_viewports() {
+        assert!(is_wider_than_video(3440, 1440));
+        assert!(!is_wider_than_video(2560, 1440));
+        assert!(!is_wider_than_video(1919, 1080));
     }
 
     #[test]

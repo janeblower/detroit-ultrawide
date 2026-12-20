@@ -60,24 +60,22 @@ impl Cinematics {
         self.0.retain(|c| c.handle != handle);
     }
 
-    fn playing(&self) -> bool {
-        self.0.iter().any(|c| c.started)
+    /// Started cinematics that haven't reached their last frame.
+    fn playing(&self, unfinished: impl Fn(usize) -> bool) -> impl Iterator<Item = &Cinematic> {
+        self.0
+            .iter()
+            .filter(move |c| c.started && unfinished(c.handle))
     }
+}
 
-    fn engine_playing(&self) -> bool {
-        self.0.iter().any(|c| c.started && c.engine)
-    }
-
-    fn publish(&self) {
-        ENGINE_PLAYING.store(self.engine_playing(), Ordering::Release);
-        let playing = self.playing();
-        if PLAYING.swap(playing, Ordering::AcqRel) != playing {
-            crate::log(if playing {
-                "video: 16:9 with blur fill"
-            } else {
-                "video: ultrawide"
-            });
-        }
+/// Engines keep some videos open after their last frame (flashbacks, until the scene ends), and
+/// pausing only stops decoding, so the frame counter is what tells a finished video apart.
+fn unfinished(handle: usize) -> bool {
+    // SAFETY: tracked handles are open (removed before BinkClose, under the same lock); HBINK
+    // starts with Width, Height, Frames, FrameNum.
+    unsafe {
+        let fields = handle as *const u32;
+        fields.add(3).read() < fields.add(2).read()
     }
 }
 
@@ -85,12 +83,26 @@ fn cinematics() -> std::sync::MutexGuard<'static, Cinematics> {
     CINEMATICS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// True from the first frame of a full-screen pre-rendered video until it closes, paused or not.
+/// True from the first frame of a full-screen pre-rendered video until its last, paused or not.
+/// Called once per present; it also refreshes `engine_playing`.
 pub fn active() -> bool {
-    PLAYING.load(Ordering::Acquire)
+    let list = cinematics();
+    let (playing, engine) = list
+        .playing(unfinished)
+        .fold((false, false), |(_, engine), c| (true, engine || c.engine));
+    drop(list);
+    ENGINE_PLAYING.store(engine, Ordering::Release);
+    if PLAYING.swap(playing, Ordering::AcqRel) != playing {
+        crate::log(if playing {
+            "video: 16:9 with blur fill"
+        } else {
+            "video: ultrawide"
+        });
+    }
+    playing
 }
 
-/// True while a video the engine draws across the viewport is playing.
+/// True while a video the engine draws across the viewport is playing, as of the last present.
 pub fn engine_playing() -> bool {
     ENGINE_PLAYING.load(Ordering::Acquire)
 }
@@ -142,9 +154,10 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
         }
         let width = handle.cast::<u32>().read();
         let height = handle.cast::<u32>().add(1).read();
+        let frames = handle.cast::<u32>().add(2).read();
         let cinematic = is_cinematic(width, height, flags);
         crate::log(&format!(
-            "BinkOpen {width}x{height} flags {flags:#x} caller RVA {caller:#x} \
+            "BinkOpen {width}x{height} {frames} frames flags {flags:#x} caller RVA {caller:#x} \
              opener RVA {opener:#x} cinematic {cinematic}"
         ));
         if cinematic {
@@ -156,11 +169,7 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
 
 /// Every shown frame is decoded here; flashbacks synced to a scene never reach BinkNextFrame.
 unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, count: i32) -> i32 {
-    let mut list = cinematics();
-    if list.advance(handle as usize) {
-        list.publish();
-    }
-    drop(list);
+    cinematics().advance(handle as usize);
     // SAFETY: REAL_DO_FRAME is the game's own BinkDoFrameAsyncMulti import.
     unsafe {
         let real: BinkDoFrameFn = std::mem::transmute(REAL_DO_FRAME.load(Ordering::Acquire));
@@ -169,10 +178,7 @@ unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, 
 }
 
 unsafe extern "system" fn bink_close(handle: *mut c_void) {
-    let mut list = cinematics();
-    list.close(handle as usize);
-    list.publish();
-    drop(list);
+    cinematics().close(handle as usize);
     // SAFETY: REAL_CLOSE is the game's own BinkClose import.
     unsafe {
         let real: BinkHandleFn = std::mem::transmute(REAL_CLOSE.load(Ordering::Acquire));
@@ -203,21 +209,22 @@ mod tests {
     #[test]
     fn playback_follows_bink_events() {
         let mut list = Cinematics(Vec::new());
+        let engine_playing =
+            |list: &Cinematics, finished: usize| list.playing(|h| h != finished).any(|c| c.engine);
         list.open(1, false);
         list.open(2, true);
         list.open(3, true);
-        assert!(!list.playing(), "nothing has started yet");
+        assert_eq!(list.playing(|_| true).count(), 0, "nothing has started yet");
         assert!(list.advance(1));
         assert!(!list.advance(1), "only the first frame starts playback");
         assert!(!list.advance(9), "untracked handles are ignored");
-        assert!(list.playing());
-        assert!(!list.engine_playing(), "the UI video is already 16:9");
+        assert!(!engine_playing(&list, 0), "the UI video is already 16:9");
         assert!(list.advance(2));
-        assert!(list.engine_playing());
+        assert!(engine_playing(&list, 0));
+        assert!(!engine_playing(&list, 2), "video 2 reached its last frame");
         list.close(1);
-        assert!(list.engine_playing(), "video 2 is still playing");
         list.close(2);
-        assert!(!list.playing(), "video 3 was opened but never played");
+        assert_eq!(list.playing(|_| true).count(), 0, "video 3 never played");
         list.close(3);
         assert!(list.0.is_empty());
     }

@@ -1,9 +1,9 @@
 //! Tracks full-screen pre-rendered Bink videos.
 //!
 //! Videos opened by the Scaleform UI (the boot videos) are placed at 16:9 by the UI itself
-//! (0x140bc4748). The rest the engine draws across the whole render viewport, which the
-//! ultrawide patch makes as wide as the screen; `movie` narrows that one draw back to 16:9.
-//! While either kind plays, the present hook fills the bars.
+//! (0x140bc4748); the present hook fills their bars. The rest the engine draws across the whole
+//! render viewport, which the ultrawide patch makes as wide as the screen; `movie` narrows that
+//! draw back to 16:9 and paints the bars inside the engine's own pass.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -26,8 +26,8 @@ static REAL_CLOSE: AtomicUsize = AtomicUsize::new(0);
 static REAL_DO_FRAME: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static CINEMATICS: Mutex<Cinematics> = Mutex::new(Cinematics(Vec::new()));
-static PLAYING: AtomicBool = AtomicBool::new(false);
-static ENGINE_PLAYING: AtomicBool = AtomicBool::new(false);
+static UI_PLAYING: AtomicBool = AtomicBool::new(false);
+static ENGINE_OPEN: AtomicBool = AtomicBool::new(false);
 
 struct Cinematic {
     handle: usize,
@@ -60,22 +60,28 @@ impl Cinematics {
         self.0.retain(|c| c.handle != handle);
     }
 
-    /// Started cinematics that haven't reached their last frame.
-    fn playing(&self, unfinished: impl Fn(usize) -> bool) -> impl Iterator<Item = &Cinematic> {
-        self.0
-            .iter()
-            .filter(move |c| c.started && unfinished(c.handle))
+    /// (a UI video is playing, an engine video has started and is still open).
+    fn state(&self) -> (bool, bool) {
+        let started = |engine: bool| self.0.iter().any(|c| c.started && c.engine == engine);
+        (started(false), started(true))
     }
-}
 
-/// Engines keep some videos open after their last frame (flashbacks, until the scene ends), and
-/// pausing only stops decoding, so the frame counter is what tells a finished video apart.
-fn unfinished(handle: usize) -> bool {
-    // SAFETY: tracked handles are open (removed before BinkClose, under the same lock); HBINK
-    // starts with Width, Height, Frames, FrameNum.
-    unsafe {
-        let fields = handle as *const u32;
-        fields.add(3).read() < fields.add(2).read()
+    fn publish(&self) {
+        let (ui, engine) = self.state();
+        if UI_PLAYING.swap(ui, Ordering::AcqRel) != ui {
+            crate::log(if ui {
+                "video: UI video"
+            } else {
+                "video: UI video ended"
+            });
+        }
+        if ENGINE_OPEN.swap(engine, Ordering::AcqRel) != engine {
+            crate::log(if engine {
+                "video: engine video"
+            } else {
+                "video: engine video closed"
+            });
+        }
     }
 }
 
@@ -83,28 +89,15 @@ fn cinematics() -> std::sync::MutexGuard<'static, Cinematics> {
     CINEMATICS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// True from the first frame of a full-screen pre-rendered video until its last, paused or not.
-/// Called once per present; it also refreshes `engine_playing`.
-pub fn active() -> bool {
-    let list = cinematics();
-    let (playing, engine) = list
-        .playing(unfinished)
-        .fold((false, false), |(_, engine), c| (true, engine || c.engine));
-    drop(list);
-    ENGINE_PLAYING.store(engine, Ordering::Release);
-    if PLAYING.swap(playing, Ordering::AcqRel) != playing {
-        crate::log(if playing {
-            "video: 16:9 with blur fill"
-        } else {
-            "video: ultrawide"
-        });
-    }
-    playing
+/// True while a video placed at 16:9 by the UI plays; the present hook fills its bars.
+pub fn ui_playing() -> bool {
+    UI_PLAYING.load(Ordering::Acquire)
 }
 
-/// True while a video the engine draws across the viewport is playing, as of the last present.
-pub fn engine_playing() -> bool {
-    ENGINE_PLAYING.load(Ordering::Acquire)
+/// True from the first frame of an engine video until it closes. Flashbacks stay open after
+/// their last frame, so `movie` also checks that the video is actually drawn.
+pub fn engine_open() -> bool {
+    ENGINE_OPEN.load(Ordering::Acquire)
 }
 
 /// Full-screen cinematics are 1920x1080; in-world screens use smaller, non-16:9 videos.
@@ -169,7 +162,11 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
 
 /// Every shown frame is decoded here; flashbacks synced to a scene never reach BinkNextFrame.
 unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, count: i32) -> i32 {
-    cinematics().advance(handle as usize);
+    let mut list = cinematics();
+    if list.advance(handle as usize) {
+        list.publish();
+    }
+    drop(list);
     // SAFETY: REAL_DO_FRAME is the game's own BinkDoFrameAsyncMulti import.
     unsafe {
         let real: BinkDoFrameFn = std::mem::transmute(REAL_DO_FRAME.load(Ordering::Acquire));
@@ -178,7 +175,10 @@ unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, 
 }
 
 unsafe extern "system" fn bink_close(handle: *mut c_void) {
-    cinematics().close(handle as usize);
+    let mut list = cinematics();
+    list.close(handle as usize);
+    list.publish();
+    drop(list);
     // SAFETY: REAL_CLOSE is the game's own BinkClose import.
     unsafe {
         let real: BinkHandleFn = std::mem::transmute(REAL_CLOSE.load(Ordering::Acquire));
@@ -209,22 +209,20 @@ mod tests {
     #[test]
     fn playback_follows_bink_events() {
         let mut list = Cinematics(Vec::new());
-        let engine_playing =
-            |list: &Cinematics, finished: usize| list.playing(|h| h != finished).any(|c| c.engine);
         list.open(1, false);
         list.open(2, true);
         list.open(3, true);
-        assert_eq!(list.playing(|_| true).count(), 0, "nothing has started yet");
+        assert_eq!(list.state(), (false, false), "nothing has started yet");
         assert!(list.advance(1));
         assert!(!list.advance(1), "only the first frame starts playback");
         assert!(!list.advance(9), "untracked handles are ignored");
-        assert!(!engine_playing(&list, 0), "the UI video is already 16:9");
+        assert_eq!(list.state(), (true, false));
         assert!(list.advance(2));
-        assert!(engine_playing(&list, 0));
-        assert!(!engine_playing(&list, 2), "video 2 reached its last frame");
+        assert_eq!(list.state(), (true, true));
         list.close(1);
+        assert_eq!(list.state(), (false, true), "video 2 is still open");
         list.close(2);
-        assert_eq!(list.playing(|_| true).count(), 0, "video 3 never played");
+        assert_eq!(list.state(), (false, false), "video 3 never played");
         list.close(3);
         assert!(list.0.is_empty());
     }

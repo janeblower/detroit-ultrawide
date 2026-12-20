@@ -1,5 +1,6 @@
 //! Ultrawide fix for Detroit: Become Human (Steam build 12158144), loaded as a dinput8.dll proxy.
 
+mod bars;
 mod fill;
 mod hud;
 mod iat;

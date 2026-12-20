@@ -60,6 +60,11 @@ fn state() -> std::sync::MutexGuard<'static, Option<DeviceState>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The game's device and its memory properties, once created.
+pub fn device() -> Option<(ash::Device, vk::PhysicalDeviceMemoryProperties)> {
+    state().as_ref().map(|st| (st.device.clone(), st.memory))
+}
+
 /// Resolves a loader export of vulkan-1.dll (already loaded as a game import).
 fn loader_proc(name: &CStr) -> *const c_void {
     let module = unsafe { crate::sys::GetModuleHandleW(crate::sys::wide("vulkan-1.dll").as_ptr()) };
@@ -178,6 +183,8 @@ unsafe extern "system" fn destroy_device(
 ) {
     let mut guard = state();
     if let Some(mut st) = guard.take_if(|st| st.device.handle() == device) {
+        // SAFETY: the game is destroying the device, so nothing of ours is in use after this.
+        unsafe { crate::movie::destroy(&st.device) };
         for swap in st.swapchains.values_mut() {
             if let Some(Ok(fill)) = swap.fill.as_mut() {
                 // SAFETY: the game is destroying the device, so nothing of ours is in use after this.
@@ -370,7 +377,8 @@ unsafe extern "system" fn queue_present(
     let real = real!(REAL_QUEUE_PRESENT, vk::PFN_vkQueuePresentKHR);
     // SAFETY: the game passes a valid present info.
     let info_ref = unsafe { &*info };
-    let replaced = crate::video::active()
+    crate::movie::on_present();
+    let replaced = crate::video::ui_playing()
         .then(|| fill_before_present(queue, info_ref))
         .flatten();
     match replaced {

@@ -4,7 +4,7 @@ use ash::vk;
 
 use crate::hud::VANILLA_ASPECT;
 
-mod spirv {
+pub(crate) mod spirv {
     include!(concat!(env!("OUT_DIR"), "/shaders.rs"));
 }
 
@@ -12,10 +12,10 @@ pub const BLUR_FORMAT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 /// The first blur level is half the video area; each further mip halves it again, so every
 /// blit is a clean 2x box filter.
 const BLUR_DOWNSCALE: u32 = 2;
-const BLUR_MIPS: u32 = 6;
+pub(crate) const BLUR_MIPS: u32 = 6;
 /// Mip sampled by the shader (160x90 at 1440p) with B-spline filtering and a 7x7 gaussian.
-const BLUR_LOD: f32 = 3.0;
-const DIM: f32 = 0.45;
+pub(crate) const BLUR_LOD: f32 = 3.0;
+pub(crate) const DIM: f32 = 0.45;
 /// Extra zoom so the blurred edges of the frame stay off screen.
 const ZOOM: f32 = 1.08;
 
@@ -56,13 +56,13 @@ pub fn uv_scale(width: u32, height: u32) -> [f32; 2] {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Params {
-    uv_scale: [f32; 2],
-    texel: [f32; 2],
-    lod: f32,
-    dim: f32,
-    mode: u32,
-    pad: u32,
+pub(crate) struct Params {
+    pub uv_scale: [f32; 2],
+    pub texel: [f32; 2],
+    pub lod: f32,
+    pub dim: f32,
+    pub mode: u32,
+    pub pad: u32,
 }
 
 struct Frame {
@@ -102,7 +102,7 @@ pub struct Target<'a> {
     pub memory: &'a vk::PhysicalDeviceMemoryProperties,
 }
 
-fn memory_type(
+pub(crate) fn memory_type(
     props: &vk::PhysicalDeviceMemoryProperties,
     bits: u32,
     flags: vk::MemoryPropertyFlags,
@@ -115,7 +115,7 @@ fn memory_type(
     })
 }
 
-fn color_range(mip: u32, count: u32) -> vk::ImageSubresourceRange {
+pub(crate) fn color_range(mip: u32, count: u32) -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: mip,
@@ -125,7 +125,7 @@ fn color_range(mip: u32, count: u32) -> vk::ImageSubresourceRange {
     }
 }
 
-fn layers(mip: u32) -> vk::ImageSubresourceLayers {
+pub(crate) fn layers(mip: u32) -> vk::ImageSubresourceLayers {
     vk::ImageSubresourceLayers {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         mip_level: mip,
@@ -134,7 +134,7 @@ fn layers(mip: u32) -> vk::ImageSubresourceLayers {
     }
 }
 
-fn corner(x: u32, y: u32) -> vk::Offset3D {
+pub(crate) fn corner(x: u32, y: u32) -> vk::Offset3D {
     vk::Offset3D {
         x: x as i32,
         y: y as i32,
@@ -142,8 +142,80 @@ fn corner(x: u32, y: u32) -> vk::Offset3D {
     }
 }
 
-fn origin() -> vk::Offset3D {
+pub(crate) fn origin() -> vk::Offset3D {
     vk::Offset3D { x: 0, y: 0, z: 0 }
+}
+
+/// A full-screen-triangle pipeline: `FILL_VS` plus `fs`, with dynamic viewport and scissor.
+///
+/// # Safety
+/// `device` must be live and `layout`/`render_pass` created on it.
+pub(crate) unsafe fn pipeline(
+    device: &ash::Device,
+    fs_code: &[u32],
+    fs_entry: &std::ffi::CStr,
+    layout: vk::PipelineLayout,
+    render_pass: vk::RenderPass,
+) -> Result<vk::Pipeline, vk::Result> {
+    // SAFETY: shader modules are destroyed once the pipeline is built.
+    unsafe {
+        let vs = device.create_shader_module(
+            &vk::ShaderModuleCreateInfo::default().code(spirv::FILL_VS),
+            None,
+        )?;
+        let fs = match device
+            .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(fs_code), None)
+        {
+            Ok(fs) => fs,
+            Err(e) => {
+                device.destroy_shader_module(vs, None);
+                return Err(e);
+            }
+        };
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::VERTEX)
+                .module(vs)
+                .name(c"vs"),
+            vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fs)
+                .name(fs_entry),
+        ];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::PipelineViewportStateCreateInfo::default()
+            .viewport_count(1)
+            .scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachment);
+        let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+        let info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(&stages)
+            .vertex_input_state(&vertex_input)
+            .input_assembly_state(&assembly)
+            .viewport_state(&viewport)
+            .rasterization_state(&raster)
+            .multisample_state(&multisample)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic)
+            .layout(layout)
+            .render_pass(render_pass)
+            .subpass(0);
+        let result = device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
+        device.destroy_shader_module(vs, None);
+        device.destroy_shader_module(fs, None);
+        result.map(|p| p[0]).map_err(|(_, e)| e)
+    }
 }
 
 impl Fill {
@@ -408,67 +480,15 @@ impl Fill {
     }
 
     unsafe fn create_pipeline(&self, device: &ash::Device) -> Result<vk::Pipeline, vk::Result> {
-        // SAFETY: shader modules are destroyed once the pipeline is built.
+        // SAFETY: the layout and render pass are live objects of this fill.
         unsafe {
-            let vs = device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(spirv::FILL_VS),
-                None,
-            )?;
-            let fs = match device.create_shader_module(
-                &vk::ShaderModuleCreateInfo::default().code(spirv::FILL_FS),
-                None,
-            ) {
-                Ok(fs) => fs,
-                Err(e) => {
-                    device.destroy_shader_module(vs, None);
-                    return Err(e);
-                }
-            };
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(vs)
-                    .name(c"vs"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(fs)
-                    .name(c"fs"),
-            ];
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-                .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-            let viewport = vk::PipelineViewportStateCreateInfo::default()
-                .viewport_count(1)
-                .scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-                .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            let blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
-            let blend =
-                vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_attachment);
-            let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic =
-                vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&assembly)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&multisample)
-                .color_blend_state(&blend)
-                .dynamic_state(&dynamic)
-                .layout(self.pipeline_layout)
-                .render_pass(self.render_pass)
-                .subpass(0);
-            let result = device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
-            device.destroy_shader_module(vs, None);
-            device.destroy_shader_module(fs, None);
-            result.map(|p| p[0]).map_err(|(_, e)| e)
+            pipeline(
+                device,
+                spirv::FILL_FS,
+                c"fs",
+                self.pipeline_layout,
+                self.render_pass,
+            )
         }
     }
 

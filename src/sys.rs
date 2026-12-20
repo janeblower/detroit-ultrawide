@@ -19,14 +19,15 @@ unsafe extern "system" {
     ) -> u16;
 }
 
-/// Return address of the function that called the caller of this function (0 if unknown).
+/// Return addresses of the caller of this function's caller and of the one above it
+/// (0 where unknown).
 #[inline(never)]
-pub fn caller_address() -> usize {
-    let mut frame = std::ptr::null_mut();
+pub fn callers() -> [usize; 2] {
+    let mut frames = [std::ptr::null_mut(); 2];
     // Skips this function and its (non-inlined) caller, landing in the game code.
-    // SAFETY: room for exactly one frame is passed.
-    let captured = unsafe { RtlCaptureStackBackTrace(2, 1, &mut frame, std::ptr::null_mut()) };
-    if captured == 1 { frame as usize } else { 0 }
+    // SAFETY: room for exactly two frames is passed; unfilled ones stay null.
+    unsafe { RtlCaptureStackBackTrace(2, 2, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    frames.map(|f| f as usize)
 }
 
 /// Writes `bytes` over read-only or executable memory and restores its protection.

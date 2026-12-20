@@ -20,10 +20,11 @@ const BINK_FILE_HANDLE: u32 = 0x0080_0000;
 
 type BinkOpenFn = unsafe extern "system" fn(*const i8, u32) -> *mut c_void;
 type BinkHandleFn = unsafe extern "system" fn(*mut c_void);
+type BinkDoFrameFn = unsafe extern "system" fn(*mut c_void, *mut u32, i32) -> i32;
 
 static REAL_OPEN: AtomicUsize = AtomicUsize::new(0);
 static REAL_CLOSE: AtomicUsize = AtomicUsize::new(0);
-static REAL_NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
+static REAL_DO_FRAME: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static CINEMATICS: Mutex<Cinematics> = Mutex::new(Cinematics(Vec::new()));
 static PLAYING: AtomicBool = AtomicBool::new(false);
@@ -101,9 +102,9 @@ pub unsafe fn install(base: *mut u8) -> Result<(), String> {
             ("BinkOpen", bink_open as *const () as usize, &REAL_OPEN),
             ("BinkClose", bink_close as *const () as usize, &REAL_CLOSE),
             (
-                "BinkNextFrame",
-                bink_next_frame as *const () as usize,
-                &REAL_NEXT_FRAME,
+                "BinkDoFrameAsyncMulti",
+                bink_do_frame as *const () as usize,
+                &REAL_DO_FRAME,
             ),
         ];
         for (name, hook, real) in hooks {
@@ -141,14 +142,15 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
     }
 }
 
-unsafe extern "system" fn bink_next_frame(handle: *mut c_void) {
+/// Every shown frame is decoded here; flashbacks synced to a scene never reach BinkNextFrame.
+unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, count: i32) -> i32 {
     if cinematics().advance(handle as usize) && !PLAYING.swap(true, Ordering::AcqRel) {
         crate::log("video: 16:9 with blur fill");
     }
-    // SAFETY: REAL_NEXT_FRAME is the game's own BinkNextFrame import.
+    // SAFETY: REAL_DO_FRAME is the game's own BinkDoFrameAsyncMulti import.
     unsafe {
-        let real: BinkHandleFn = std::mem::transmute(REAL_NEXT_FRAME.load(Ordering::Acquire));
-        real(handle);
+        let real: BinkDoFrameFn = std::mem::transmute(REAL_DO_FRAME.load(Ordering::Acquire));
+        real(handle, threads, count)
     }
 }
 

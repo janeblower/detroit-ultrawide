@@ -1,0 +1,19 @@
+[package]
+name = "detroit-ultrawide"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "dinput8"
+crate-type = ["cdylib"]
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["std"] }
+
+[build-dependencies]
+naga = { version = "30", default-features = false, features = ["wgsl-in", "spv-out"] }
+
+[profile.release]
+panic = "abort"
+opt-level = 3
+lto = true

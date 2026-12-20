@@ -315,7 +315,11 @@ unsafe extern "system" fn destroy_swapchain(
 }
 
 /// Runs the fill for a single-swapchain present; returns the semaphore to wait on instead.
-fn fill_before_present(queue: vk::Queue, info: &vk::PresentInfoKHR) -> Option<vk::Semaphore> {
+fn fill_before_present(
+    queue: vk::Queue,
+    info: &vk::PresentInfoKHR,
+    stretched: bool,
+) -> Option<vk::Semaphore> {
     if info.swapchain_count != 1 {
         return None;
     }
@@ -357,7 +361,7 @@ fn fill_before_present(queue: vk::Queue, info: &vk::PresentInfoKHR) -> Option<vk
     });
     let fill = fill.as_ref().ok()?;
     // SAFETY: the queue belongs to `family` and the image is the one being presented.
-    match unsafe { fill.submit(&st.device, queue, index, wait, crate::video::stretched()) } {
+    match unsafe { fill.submit(&st.device, queue, index, wait, stretched) } {
         Ok(done) => Some(done),
         Err(e) => {
             crate::log(&format!("blur fill submit failed: {e:?}"));
@@ -373,9 +377,8 @@ unsafe extern "system" fn queue_present(
     let real = real!(REAL_QUEUE_PRESENT, vk::PFN_vkQueuePresentKHR);
     // SAFETY: the game passes a valid present info.
     let info_ref = unsafe { &*info };
-    let replaced = crate::video::active()
-        .then(|| fill_before_present(queue, info_ref))
-        .flatten();
+    let replaced = crate::video::showing()
+        .and_then(|stretched| fill_before_present(queue, info_ref, stretched));
     match replaced {
         Some(done) => {
             let mut patched = *info_ref;

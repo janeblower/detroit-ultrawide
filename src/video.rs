@@ -9,6 +9,7 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::hud::VANILLA_ASPECT;
 
@@ -28,11 +29,13 @@ static REAL_DO_FRAME: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static CINEMATICS: Mutex<Cinematics> = Mutex::new(Cinematics(Vec::new()));
 static PLAYING: AtomicBool = AtomicBool::new(false);
+/// A paused video stops decoding; once its last frame is this old the pause menu is on screen.
+const FRAME_TIMEOUT: Duration = Duration::from_millis(300);
 
 struct Cinematic {
     handle: usize,
-    started: bool,
     stretched: bool,
+    last_frame: Option<Instant>,
 }
 
 /// Open cinematics.
@@ -42,30 +45,31 @@ impl Cinematics {
     fn open(&mut self, handle: usize, stretched: bool) {
         self.0.push(Cinematic {
             handle,
-            started: false,
             stretched,
+            last_frame: None,
         });
     }
 
-    /// Returns true on the first frame of a tracked cinematic.
-    fn advance(&mut self, handle: usize) -> bool {
-        match self.0.iter_mut().find(|c| c.handle == handle) {
-            Some(Cinematic { started, .. }) if !*started => {
-                *started = true;
-                true
-            }
-            _ => false,
-        }
+    /// Records a decoded frame; returns true on the first frame of a tracked cinematic.
+    fn advance(&mut self, handle: usize, now: Instant) -> bool {
+        self.0
+            .iter_mut()
+            .find(|c| c.handle == handle)
+            .is_some_and(|c| c.last_frame.replace(now).is_none())
     }
 
     /// Returns whether any cinematic is still playing.
     fn close(&mut self, handle: usize) -> bool {
         self.0.retain(|c| c.handle != handle);
-        self.0.iter().any(|c| c.started)
+        self.0.iter().any(|c| c.last_frame.is_some())
     }
 
-    fn stretched(&self) -> bool {
-        self.0.iter().any(|c| c.started && c.stretched)
+    /// `Some(stretched)` while a cinematic is still decoding frames.
+    fn showing(&self, now: Instant) -> Option<bool> {
+        self.0
+            .iter()
+            .filter(|c| c.last_frame.is_some_and(|t| now - t < FRAME_TIMEOUT))
+            .fold(None, |any, c| Some(any.unwrap_or(false) || c.stretched))
     }
 }
 
@@ -73,14 +77,10 @@ fn cinematics() -> std::sync::MutexGuard<'static, Cinematics> {
     CINEMATICS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// True while a full-screen pre-rendered video is playing.
-pub fn active() -> bool {
-    PLAYING.load(Ordering::Acquire)
-}
-
-/// True when a playing video was drawn across the whole screen by the engine.
-pub fn stretched() -> bool {
-    cinematics().stretched()
+/// `Some` while a full-screen pre-rendered video is on screen; `true` when the engine drew it
+/// stretched across the whole screen, `false` when the UI already placed it at 16:9.
+pub fn showing() -> Option<bool> {
+    cinematics().showing(Instant::now())
 }
 
 /// Full-screen cinematics are 1920x1080; in-world screens use smaller, non-16:9 videos.
@@ -144,7 +144,9 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
 
 /// Every shown frame is decoded here; flashbacks synced to a scene never reach BinkNextFrame.
 unsafe extern "system" fn bink_do_frame(handle: *mut c_void, threads: *mut u32, count: i32) -> i32 {
-    if cinematics().advance(handle as usize) && !PLAYING.swap(true, Ordering::AcqRel) {
+    if cinematics().advance(handle as usize, Instant::now())
+        && !PLAYING.swap(true, Ordering::AcqRel)
+    {
         crate::log("video: 16:9 with blur fill");
     }
     // SAFETY: REAL_DO_FRAME is the game's own BinkDoFrameAsyncMulti import.
@@ -188,17 +190,25 @@ mod tests {
 
     #[test]
     fn playback_follows_bink_events() {
+        let t = Instant::now();
         let mut list = Cinematics(Vec::new());
         list.open(1, false);
         list.open(2, true);
         list.open(3, true);
-        assert!(!list.stretched(), "nothing has started yet");
-        assert!(list.advance(1));
-        assert!(!list.advance(1), "only the first frame starts playback");
-        assert!(!list.advance(9), "untracked handles are ignored");
-        assert!(!list.stretched(), "the UI video is already 16:9");
-        assert!(list.advance(2));
-        assert!(list.stretched());
+        assert_eq!(list.showing(t), None, "nothing has started yet");
+        assert!(list.advance(1, t));
+        assert!(!list.advance(1, t), "only the first frame starts playback");
+        assert!(!list.advance(9, t), "untracked handles are ignored");
+        assert_eq!(list.showing(t), Some(false), "the UI video is already 16:9");
+        assert!(list.advance(2, t));
+        assert_eq!(list.showing(t), Some(true));
+        assert_eq!(
+            list.showing(t + FRAME_TIMEOUT),
+            None,
+            "paused videos stop decoding"
+        );
+        assert!(!list.advance(2, t + FRAME_TIMEOUT));
+        assert_eq!(list.showing(t + FRAME_TIMEOUT), Some(true), "resumed");
         assert!(list.close(1), "video 2 is still playing");
         assert!(!list.close(2), "video 3 was opened but never played");
         assert!(!list.close(3));

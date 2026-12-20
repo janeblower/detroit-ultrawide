@@ -17,6 +17,8 @@ pub fn ui_half_extent(aspect: f32) -> f32 {
     }
 }
 
+const CENTER: u8 = 4;
+
 pub struct Piece {
     pub pivot: (f32, f32),
     pub size: (f32, f32),
@@ -36,7 +38,9 @@ pub fn correction(piece: &Piece, k: f32, aspect: f32) -> Option<(f32, f32)> {
         anchor,
         offset_y,
     } = *piece;
-    if anchor > 8 || w <= 0.0 || h <= 0.0 || k <= 0.0 || aspect <= 0.0 {
+    // Centre-anchored pieces are the in-world interaction markers, which the game already places
+    // over their object on the real screen; moving them makes the player aim above the object.
+    if anchor == CENTER || anchor > 8 || w <= 0.0 || h <= 0.0 || k <= 0.0 || aspect <= 0.0 {
         return None;
     }
     let has_rect = x1 - x0 != 0.0;
@@ -86,7 +90,7 @@ mod tests {
 
     #[test]
     fn vanilla_screen_needs_no_correction() {
-        for anchor in 0..=8 {
+        for anchor in (0..=8).filter(|&a| a != CENTER) {
             let (dx, dy) = correction(&piece(anchor), 0.5, VANILLA_ASPECT).unwrap();
             assert!(
                 dx.abs() < 1e-6 && dy.abs() < 1e-6,
@@ -100,6 +104,12 @@ mod tests {
         let aspect = 3440.0 / 1440.0;
         let (dx, dy) = correction(&piece(8), ui_half_extent(aspect), aspect).unwrap();
         assert!(dx != 0.0 && dy != 0.0);
+    }
+
+    #[test]
+    fn leaves_centre_anchored_markers_alone() {
+        let aspect = 3440.0 / 1440.0;
+        assert!(correction(&piece(CENTER), ui_half_extent(aspect), aspect).is_none());
     }
 
     #[test]

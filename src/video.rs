@@ -1,11 +1,9 @@
 //! Tracks full-screen pre-rendered Bink videos and keeps them at 16:9 while they play.
 //!
 //! With the ultrawide patch the render viewport spans the whole screen, so the game stretches
-//! 1920x1080 videos across it. While one is playing we restore the vanilla 16:9 viewport (the game
-//! then pillarboxes it itself) and the present hook fills the bars.
-//!
-//! Playback state changes only on Bink events. The viewport is switched from the game's own
-//! per-frame display update, right before it reads its dirty flags, so nothing races with it.
+//! 1920x1080 videos across it. While one is playing the present hook squeezes the frame back to
+//! 16:9 and fills the bars. The game's viewport is never touched at runtime: resizing it after a
+//! level loaded under a video ended in VK_ERROR_DEVICE_LOST.
 
 use std::ffi::c_void;
 use std::sync::Mutex;
@@ -13,28 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::hud::VANILLA_ASPECT;
 
-/// Second byte of the `je` at 0x14015c4c6: 0x13 takes the display-aspect branch, 0x44 is vanilla.
-const VIEWPORT_JUMP_RVA: usize = 0x15c4c7;
-const VIEWPORT_JUMP_WIDE: u8 = 0x13;
-const VIEWPORT_JUMP_VANILLA: u8 = 0x44;
-/// Display flags read by the viewport recompute; 0x10 makes it run.
-const DISPLAY_FLAGS: usize = 0x1a;
-const DISPLAY_FLAG_VIEWPORT_DIRTY: u16 = 0x10;
-/// `call 0x140150eb0` (viewport recompute) in the per-frame display update 0x140191e10.
-const UPDATE_CALL_RVA: usize = 0x191eac;
-const UPDATE_CALL_ORIGINAL: [u8; 5] = [0xe8, 0xff, 0xef, 0xfb, 0xff];
-const UPDATE_CALL_TO_THUNK: [u8; 5] = [0xe8, 0x60, 0x26, 0x94, 0x00];
-const RECOMPUTE_RVA: usize = 0x150eb0;
-/// int3 padding that becomes `jmp [rip+0]; dq hook` so the call reaches this DLL.
-const THUNK_RVA: usize = 0xad4511;
-const THUNK_LEN: usize = 15;
-
 /// Set on the long-lived in-game 1080p video (opened from a file handle), never on cinematics.
 const BINK_FILE_HANDLE: u32 = 0x0080_0000;
 
 type BinkOpenFn = unsafe extern "system" fn(*const i8, u32) -> *mut c_void;
 type BinkHandleFn = unsafe extern "system" fn(*mut c_void);
-type RecomputeFn = unsafe extern "system" fn(*mut u8) -> usize;
 
 static REAL_OPEN: AtomicUsize = AtomicUsize::new(0);
 static REAL_CLOSE: AtomicUsize = AtomicUsize::new(0);
@@ -42,8 +23,6 @@ static REAL_NEXT_FRAME: AtomicUsize = AtomicUsize::new(0);
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static CINEMATICS: Mutex<Cinematics> = Mutex::new(Cinematics(Vec::new()));
 static PLAYING: AtomicBool = AtomicBool::new(false);
-/// Only touched on the game's display update thread.
-static VANILLA_APPLIED: AtomicBool = AtomicBool::new(false);
 
 /// Open cinematics and whether each has started playing.
 struct Cinematics(Vec<(usize, bool)>);
@@ -92,14 +71,8 @@ pub fn is_cinematic(width: u32, height: u32, flags: u32) -> bool {
 /// # Safety
 /// `base` must be the mapped game image.
 pub unsafe fn install(base: *mut u8) -> Result<(), String> {
-    // SAFETY: the caller guarantees `base` is the mapped image; bytes are checked before writing.
+    // SAFETY: the caller guarantees `base` is the mapped image.
     unsafe {
-        let read = |rva: usize, len: usize| std::slice::from_raw_parts(base.add(rva), len);
-        if read(UPDATE_CALL_RVA, 5) != UPDATE_CALL_ORIGINAL
-            || read(THUNK_RVA, THUNK_LEN) != [0xcc; THUNK_LEN]
-        {
-            return Err("display update call differs: unsupported game build".into());
-        }
         BASE.store(base as usize, Ordering::Release);
         let hooks: [(&str, usize, &AtomicUsize); 3] = [
             ("BinkOpen", bink_open as *const () as usize, &REAL_OPEN),
@@ -116,10 +89,6 @@ pub unsafe fn install(base: *mut u8) -> Result<(), String> {
                 Ordering::Release,
             );
         }
-        let mut thunk = vec![0xff, 0x25, 0, 0, 0, 0];
-        thunk.extend_from_slice(&(display_update as *const () as usize).to_ne_bytes());
-        crate::sys::write_code(base.add(THUNK_RVA), &thunk)?;
-        crate::sys::write_code(base.add(UPDATE_CALL_RVA), &UPDATE_CALL_TO_THUNK)?;
     }
     Ok(())
 }
@@ -148,8 +117,8 @@ unsafe extern "system" fn bink_open(name: *const i8, flags: u32) -> *mut c_void 
 }
 
 unsafe extern "system" fn bink_next_frame(handle: *mut c_void) {
-    if cinematics().advance(handle as usize) {
-        PLAYING.store(true, Ordering::Release);
+    if cinematics().advance(handle as usize) && !PLAYING.swap(true, Ordering::AcqRel) {
+        crate::log("video: 16:9 with blur fill");
     }
     // SAFETY: REAL_NEXT_FRAME is the game's own BinkNextFrame import.
     unsafe {
@@ -160,47 +129,13 @@ unsafe extern "system" fn bink_next_frame(handle: *mut c_void) {
 
 unsafe extern "system" fn bink_close(handle: *mut c_void) {
     let playing = cinematics().close(handle as usize);
-    PLAYING.store(playing, Ordering::Release);
+    if PLAYING.swap(playing, Ordering::AcqRel) && !playing {
+        crate::log("video: ultrawide");
+    }
     // SAFETY: REAL_CLOSE is the game's own BinkClose import.
     unsafe {
         let real: BinkHandleFn = std::mem::transmute(REAL_CLOSE.load(Ordering::Acquire));
         real(handle);
-    }
-}
-
-/// Stands in for the viewport recompute call in the game's display update.
-unsafe extern "system" fn display_update(display: *mut u8) -> usize {
-    let base = BASE.load(Ordering::Acquire) as *mut u8;
-    let want_vanilla = active();
-    if VANILLA_APPLIED.load(Ordering::Relaxed) != want_vanilla && !display.is_null() {
-        let byte = if want_vanilla {
-            VIEWPORT_JUMP_VANILLA
-        } else {
-            VIEWPORT_JUMP_WIDE
-        };
-        // SAFETY: the RVA was checked at install time.
-        match unsafe { crate::sys::write_code(base.add(VIEWPORT_JUMP_RVA), &[byte]) } {
-            Ok(()) => {
-                // SAFETY: `display` is the object the game passes to its own recompute, and this
-                // is the game thread that reads and clears these flags.
-                unsafe {
-                    let flags = display.add(DISPLAY_FLAGS).cast::<u16>();
-                    flags.write_unaligned(flags.read_unaligned() | DISPLAY_FLAG_VIEWPORT_DIRTY);
-                }
-                VANILLA_APPLIED.store(want_vanilla, Ordering::Relaxed);
-                crate::log(if want_vanilla {
-                    "video: 16:9 viewport"
-                } else {
-                    "video: ultrawide viewport"
-                });
-            }
-            Err(e) => crate::log(&format!("viewport switch failed: {e}")),
-        }
-    }
-    // SAFETY: the original recompute with the game's own argument.
-    unsafe {
-        let recompute: RecomputeFn = std::mem::transmute(base.add(RECOMPUTE_RVA));
-        recompute(display)
     }
 }
 
